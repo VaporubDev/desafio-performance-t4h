@@ -33,3 +33,24 @@ Fichas técnicas das ideias pesquisadas durante o projeto com status **"Pesquisa
 - **O que ganharia:** Particionar a tabela `pedidos` mensalmente ou anualmente (`PARTITION BY RANGE (criado_em)`). Consultas que filtram intervalos de data (como `/relatorios/vendas-por-dia`) realizariam *Partition Pruning*, lendo apenas as partições relevantes em vez de navegar pela árvore B-Tree de meio milhão de registros.
 - **Como testaria:** Recriar a tabela em `banco/` como particionada e medir a taxa de I/O e tempo de planejamento sob carga.
 - **O que precisaria para testar:** Alteração em `01-estrutura.sql`, o que é estritamente proibido pelas regras da régua do edital (que veta alterações no `01-estrutura.sql` original).
+
+---
+
+### 5. Índice Parcial Dedicado em `pedidos(criado_em)` para `/relatorios/vendas-por-dia`
+- **Origem / Referência:** Diagnóstico `diagnostico/05-explain-sql-vendas-por-dia.txt` e [PostgreSQL Docs - Partial Indexes](https://www.postgresql.org/docs/16/indexes-partial.html)
+- **O que ganharia:** O `EXPLAIN ANALYZE` revelou que a rota lê 2.688 buffers em `idx_pedidos_status_criado_id` porque `status` é a coluna líder e `status <> 'cancelado'` não restringe a busca por data. Um índice parcial `CREATE INDEX idx_pedidos_criado_ativo ON pedidos (criado_em, id) WHERE status <> 'cancelado'` permitiria salto direto na janela `[inicio, fim)` com redução drástica de buffers lidos.
+- **Como testaria:** Adicionar `banco/06-indice-vendas-parcial.sql`, recriar o volume (`docker compose down -v && docker compose up -d --build`) e medir o impacto no p95 e CPU do banco.
+
+---
+
+### 6. Ajuste Fino de Pool (`max: 5` e `max: 10`) Baseado na Fórmula do HikariCP
+- **Origem / Referência:** [HikariCP - About Pool Sizing](https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing) e [PostgreSQL Wiki - Number Of Database Connections](https://wiki.postgresql.org/wiki/Number_Of_Database_Connections)
+- **O que ganharia:** Embora `max: 20` tenha superado `max: 60` (experimento 08), a literatura sugere `(cores * 2) + spindles` (~3 a 5 conexões para 1 vCPU). Reduzir `max` para `5` ou `10` pode diminuir ainda mais a troca de contexto no kernel e o pico de memória por `work_mem`.
+- **Como testaria:** Alterar `max` em `api/src/db.js`, medir 3 vezes para `max: 5` e `max: 10`, e comparar com `max: 20`.
+
+---
+
+### 7. Índice `UNIQUE` e `REFRESH MATERIALIZED VIEW CONCURRENTLY` em `mv_top_produtos`
+- **Origem / Referência:** [PostgreSQL Docs - REFRESH MATERIALIZED VIEW](https://www.postgresql.org/docs/16/sql-refreshmaterializedview.html)
+- **O que ganharia:** Mitigaria a principal fraqueza da solução atual (dados defasados sob escritas) sem bloquear leituras durante a atualização. Atualmente `mv_top_produtos` não possui índice `UNIQUE` em `(id)`, o que impede o uso da cláusula `CONCURRENTLY`.
+- **Como testaria:** Adicionar `CREATE UNIQUE INDEX idx_mv_top_produtos_id ON mv_top_produtos (id);` e medir o custo de CPU/latência de um `REFRESH CONCURRENTLY` periódico durante carga concorrente.
